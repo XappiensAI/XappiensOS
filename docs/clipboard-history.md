@@ -35,7 +35,9 @@ detiene al cerrar la sesión incluso si el gestor del usuario sigue activo.
 El mismo programa sin argumentos abre o cierra el diálogo.
 
 `configure-desktop` copia la configuración de atajos distribuida por COSMIC y
-añade Super + V. Publica el directorio completo mediante un enlace atómico en
+añade Super + V, además de las capturas de pantalla (Impr Pant fiable, Mayús +
+Impr Pant y Super + Mayús + S; ver [screenshots.md](screenshots.md)). Publica el
+directorio completo mediante un enlace atómico en
 `/etc/xappiens/cosmic/com.system76.CosmicSettings.Shortcuts/v1`. Es necesario
 copiar también `system_actions`: `cosmic-config` elige un directorio completo,
 no busca cada clave por separado entre varios directorios.

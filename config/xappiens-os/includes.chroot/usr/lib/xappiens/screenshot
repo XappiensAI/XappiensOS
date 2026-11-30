@@ -1,0 +1,164 @@
+#!/usr/bin/python3
+"""Captura de pantalla fiable para COSMIC en XappiensOS.
+
+Impr Pant usa este programa en lugar de ``cosmic-screenshot`` a pelo. El
+diálogo interactivo del portal falla a veces (portal caído o error de
+importación de texturas GPU); aquí se captura sin modal, se reintenta tras
+reiniciar el portal COSMIC y se notifica el resultado.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+
+
+APP = "Captura"
+COSMIC_SCREENSHOT = "cosmic-screenshot"
+PORTAL_COSMIC = "/usr/libexec/xdg-desktop-portal-cosmic"
+
+
+def notify(title: str, body: str) -> None:
+    try:
+        subprocess.run(
+            ["notify-send", "-a", APP, title, body],
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def pictures_dir() -> Path:
+    pictures = None
+    try:
+        result = subprocess.run(
+            ["xdg-user-dir", "PICTURES"],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if result.returncode == 0:
+            value = result.stdout.strip()
+            if value and value != Path.home().as_posix():
+                pictures = Path(value)
+    except (OSError, subprocess.TimeoutExpired):
+        pictures = None
+    if pictures is None:
+        for name in ("Imágenes", "Images", "Pictures"):
+            candidate = Path.home() / name
+            if candidate.is_dir():
+                pictures = candidate
+                break
+    if pictures is None:
+        pictures = Path.home() / "Imágenes"
+    target = pictures / "Screenshots"
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def portal_cosmic_running() -> bool:
+    try:
+        result = subprocess.run(
+            ["pgrep", "-f", r"/usr/libexec/xdg-desktop-portal-cosmic"],
+            check=False,
+            capture_output=True,
+            timeout=5,
+        )
+        return result.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def restart_portal_cosmic() -> None:
+    """Reinicia el backend de captura de COSMIC sin tumbar la sesión."""
+    subprocess.run(
+        ["pkill", "-f", r"/usr/libexec/xdg-desktop-portal-cosmic"],
+        check=False,
+        timeout=5,
+    )
+    time.sleep(0.4)
+    if not Path(PORTAL_COSMIC).is_file():
+        return
+    # El portal principal lo vuelve a enlazar; arrancarlo a mano evita la
+    # primera Impr Pant en vacío tras un Broken pipe.
+    subprocess.Popen(
+        [PORTAL_COSMIC],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        env=os.environ.copy(),
+    )
+    time.sleep(0.6)
+
+
+def run_cosmic_screenshot(interactive: bool, save_dir: Path) -> int:
+    command = [COSMIC_SCREENSHOT]
+    if interactive:
+        command.extend(["--interactive=true", "--modal=true"])
+    else:
+        command.extend(
+            [
+                "--interactive=false",
+                "--modal=false",
+                f"--save-dir={save_dir}",
+            ]
+        )
+    command.append("--notify=true")
+    try:
+        completed = subprocess.run(command, check=False, timeout=60)
+    except FileNotFoundError:
+        notify("Captura falló", "No está instalado cosmic-screenshot")
+        return 127
+    except subprocess.TimeoutExpired:
+        notify("Captura falló", "La captura no respondió a tiempo")
+        return 124
+    return int(completed.returncode)
+
+
+def capture(interactive: bool) -> int:
+    if interactive:
+        return run_cosmic_screenshot(True, pictures_dir())
+
+    save_dir = pictures_dir()
+    if not portal_cosmic_running():
+        restart_portal_cosmic()
+
+    code = run_cosmic_screenshot(False, save_dir)
+    if code == 0:
+        return 0
+
+    restart_portal_cosmic()
+    code = run_cosmic_screenshot(False, save_dir)
+    if code == 0:
+        return 0
+
+    # Último recurso: UI interactiva, por si el fallo era solo del modo directo.
+    notify("Captura", "Reintentando con el selector de captura")
+    return run_cosmic_screenshot(True, save_dir)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--interactive",
+        action="store_true",
+        help="abre el selector de cosmic-screenshot (Impr Pant + Mayús)",
+    )
+    args = parser.parse_args(argv)
+    if shutil.which(COSMIC_SCREENSHOT) is None and not Path(
+        "/usr/bin/cosmic-screenshot"
+    ).is_file():
+        notify("Captura falló", "Falta el paquete cosmic-screenshot")
+        return 127
+    return capture(interactive=args.interactive)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

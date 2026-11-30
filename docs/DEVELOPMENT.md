@@ -150,6 +150,12 @@ Se conservan las asignaciones de teclado personalizadas: si ya habías asignado
 Super + V a otra función, puedes cambiarla en los ajustes de teclado de COSMIC.
 Consulta [la integración y las pruebas de escritorio](clipboard-history.md).
 
+## Capturas de pantalla
+
+**Impr Pant** usa `/usr/lib/xappiens/screenshot` (captura directa con reintento
+del portal COSMIC). **Mayús + Impr Pant** abre el selector interactivo y
+**Super + Mayús + S** el recorte de área. Detalle en [screenshots.md](screenshots.md).
+
 ## Pruebas
 
 ```bash
