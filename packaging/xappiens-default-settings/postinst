@@ -35,6 +35,7 @@ case "$1" in
         echo "Ahora este sistema es $(. /etc/os-release; echo "$PRETTY_NAME")."
         echo "Reinicia para ver la nueva pantalla de arranque."
         echo "En la siguiente sesión COSMIC, Super+V abrirá el historial del portapapeles."
+        echo "Impr Pant captura sin modal; Mayús+Impr Pant abre el selector; Super+Mayús+S recorta un área."
         ;;
 esac
 

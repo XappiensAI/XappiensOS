@@ -28,7 +28,10 @@ class DesktopConfigurationTest(unittest.TestCase):
         self.source.mkdir()
         self.original = '{\n    (modifiers: [Super], key: "t"): System(Terminal),\n}\n'
         (self.source / "defaults").write_text(self.original)
-        (self.source / "system_actions").write_text('{Terminal: "cosmic-term"}\n')
+        (self.source / "system_actions").write_text(
+            '{\n    Terminal: "cosmic-term",\n'
+            '    Screenshot: "cosmic-screenshot",\n}\n'
+        )
         self.destination = self.root / "generated" / "v1"
 
     def test_preserves_upstream_and_copies_complete_directory(self):
@@ -37,15 +40,22 @@ class DesktopConfigurationTest(unittest.TestCase):
         self.assertEqual((self.source / "defaults").read_text(), self.original)
         self.assertIn('key: "t"', (self.destination / "defaults").read_text())
         self.assertIn(desktop.BINDING, (self.destination / "defaults").read_text())
-        self.assertEqual((self.destination / "system_actions").read_bytes(),
-                         (self.source / "system_actions").read_bytes())
+        self.assertIn(desktop.SCREENSHOT_BINDINGS,
+                      (self.destination / "defaults").read_text())
+        actions = (self.destination / "system_actions").read_text()
+        self.assertIn(desktop.SCREENSHOT_ACTION, actions)
+        self.assertNotIn(desktop.SCREENSHOT_ACTION_UPSTREAM, actions)
+        self.assertIn('Terminal: "cosmic-term"', actions)
 
     def test_idempotent_refresh_and_last_good_configuration(self):
         desktop.configure(self.source, self.destination)
         previous = self.destination.resolve()
         desktop.configure(self.source, self.destination)
         self.assertEqual(self.destination.resolve(), previous)
-        (self.source / "system_actions").write_text('{Terminal: "new-terminal"}\n')
+        (self.source / "system_actions").write_text(
+            '{\n    Terminal: "new-terminal",\n'
+            '    Screenshot: "cosmic-screenshot",\n}\n'
+        )
         desktop.configure(self.source, self.destination)
         self.assertNotEqual(self.destination.resolve(), previous)
         self.assertFalse(previous.exists())

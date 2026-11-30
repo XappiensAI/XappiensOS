@@ -22,6 +22,25 @@ MARKER = ".xappiens-generated"
 BINDING = ('    (modifiers: [Super], key: "v", '
            'description: Some("Historial del portapapeles")): '
            'Spawn("/usr/lib/xappiens/clipboard-history"),\n')
+SCREENSHOT_BINDINGS = (
+    '    (modifiers: [Shift], key: "Print", '
+    'description: Some("Selector de captura")): '
+    'Spawn("/usr/lib/xappiens/screenshot --interactive"),\n'
+    '    (modifiers: [Super, Shift], key: "s", '
+    'description: Some("Recorte de área")): '
+    'Spawn("/usr/lib/xappiens/snip-area"),\n'
+)
+SCREENSHOT_ACTION = 'Screenshot: "/usr/lib/xappiens/screenshot"'
+SCREENSHOT_ACTION_UPSTREAM = 'Screenshot: "cosmic-screenshot"'
+
+
+def patch_system_actions(text):
+    """Impr Pant usa el wrapper fiable; conserva el resto de acciones."""
+    if SCREENSHOT_ACTION in text:
+        return text
+    if SCREENSHOT_ACTION_UPSTREAM not in text:
+        raise ValueError("ha cambiado la acción Screenshot de COSMIC")
+    return text.replace(SCREENSHOT_ACTION_UPSTREAM, SCREENSHOT_ACTION, 1)
 
 
 def generated_target(destination):
@@ -53,11 +72,15 @@ def configure(source, destination):
     body = original[:-1].rstrip()
     if not body.endswith(("{", ",")):
         body += ","
-    defaults = body + "\n" + BINDING + "}\n"
+    defaults = body + "\n" + BINDING + SCREENSHOT_BINDINGS + "}\n"
+    actions = patch_system_actions(
+        (source / "system_actions").read_text(encoding="utf-8")
+    )
     previous = generated_target(destination)
     # No hay cambios: evita crear generaciones y modificar el enlace en cada apt.
     source_files = {p.name: p.read_bytes() for p in source.iterdir() if p.is_file()}
     source_files["defaults"] = defaults.encode("utf-8")
+    source_files["system_actions"] = actions.encode("utf-8")
     if previous and all((previous / name).is_file()
                         and (previous / name).read_bytes() == data
                         for name, data in source_files.items()) \

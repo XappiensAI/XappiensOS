@@ -1,0 +1,274 @@
+#!/usr/bin/python3
+"""Recorte de área para COSMIC en XappiensOS.
+
+Flameshot y grim no sirven aquí: COSMIC no expone wlr-screencopy. Se captura
+la pantalla con el portal xdg-desktop y se recorta arrastrando un rectángulo.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+from datetime import datetime
+from pathlib import Path
+
+import dbus
+from dbus.mainloop.glib import DBusGMainLoop
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
+
+
+def notify(title: str, body: str) -> None:
+    try:
+        subprocess.run(["notify-send", "-a", "Recorte", title, body], check=False)
+    except Exception:
+        pass
+
+
+def portal_screenshot(timeout_s: float = 20.0) -> Path:
+    DBusGMainLoop(set_as_default=True)
+    bus = dbus.SessionBus()
+    portal = bus.get_object(
+        "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"
+    )
+    iface = dbus.Interface(portal, "org.freedesktop.portal.Screenshot")
+    opts = dbus.Dictionary(
+        {"interactive": dbus.Boolean(False), "modal": dbus.Boolean(False)},
+        signature="sv",
+    )
+    req_path = iface.Screenshot("", opts)
+    req = bus.get_object("org.freedesktop.portal.Desktop", req_path)
+
+    result: dict = {"done": False, "response": None, "results": None}
+
+    def on_response(response, results):
+        result["done"] = True
+        result["response"] = int(response)
+        result["results"] = {str(k): results[k] for k in results.keys()}
+        loop.quit()
+
+    req.connect_to_signal(
+        "Response", on_response, dbus_interface="org.freedesktop.portal.Request"
+    )
+    loop = GLib.MainLoop()
+    GLib.timeout_add(int(timeout_s * 1000), loop.quit)
+    loop.run()
+
+    if not result["done"]:
+        raise RuntimeError("Timeout esperando la captura del portal")
+    if result["response"] != 0:
+        raise RuntimeError("Captura cancelada o denegada por el portal")
+    uri = str(result["results"].get("uri", ""))
+    if not uri.startswith("file://"):
+        raise RuntimeError(f"Portal no devolvió fichero: {result['results']!r}")
+    parsed = urllib.parse.urlparse(uri)
+    path = Path(urllib.parse.unquote(parsed.path)).resolve()
+    if not path.is_file():
+        raise RuntimeError(f"No existe la captura: {path}")
+    return path
+
+
+class SnipWindow(Gtk.Window):
+    def __init__(self, pixbuf: GdkPixbuf.Pixbuf):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL)
+        self.pixbuf = pixbuf
+        self.start = None  # (x, y)
+        self.cur = None
+        self.done_crop = None  # GdkPixbuf
+
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_keep_above(True)
+        self.fullscreen()
+        self.set_app_paintable(True)
+
+        self.drawing = Gtk.DrawingArea()
+        self.drawing.connect("draw", self.on_draw)
+        self.add(self.drawing)
+
+        self.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+            | Gdk.EventMask.KEY_PRESS_MASK
+        )
+        self.connect("button-press-event", self.on_press)
+        self.connect("button-release-event", self.on_release)
+        self.connect("motion-notify-event", self.on_motion)
+        self.connect("key-press-event", self.on_key)
+        self.set_can_focus(True)
+
+    def _norm_rect(self):
+        if not self.start or not self.cur:
+            return None
+        x0, y0 = self.start
+        x1, y1 = self.cur
+        x = int(min(x0, x1))
+        y = int(min(y0, y1))
+        w = int(abs(x1 - x0))
+        h = int(abs(y1 - y0))
+        if w < 2 or h < 2:
+            return None
+        # clamp to image
+        x = max(0, min(x, self.pixbuf.get_width() - 1))
+        y = max(0, min(y, self.pixbuf.get_height() - 1))
+        w = min(w, self.pixbuf.get_width() - x)
+        h = min(h, self.pixbuf.get_height() - y)
+        return x, y, w, h
+
+    def on_draw(self, _widget, cr):
+        # scale if window size != pixbuf (should match fullscreen)
+        alloc = self.drawing.get_allocation()
+        cr.save()
+        sx = alloc.width / max(1, self.pixbuf.get_width())
+        sy = alloc.height / max(1, self.pixbuf.get_height())
+        cr.scale(sx, sy)
+        Gdk.cairo_set_source_pixbuf(cr, self.pixbuf, 0, 0)
+        cr.paint()
+        cr.restore()
+
+        # dim overlay
+        cr.set_source_rgba(0, 0, 0, 0.45)
+        cr.paint()
+
+        rect = self._norm_rect()
+        if rect:
+            x, y, w, h = rect
+            x, y, w, h = x * sx, y * sy, w * sx, h * sy
+            # clear dim inside selection by redrawing crop
+            cr.save()
+            cr.rectangle(x, y, w, h)
+            cr.clip()
+            cr.scale(sx, sy)
+            Gdk.cairo_set_source_pixbuf(cr, self.pixbuf, 0, 0)
+            cr.paint()
+            cr.restore()
+            # border
+            cr.set_source_rgb(0.12, 0.55, 1.0)
+            cr.set_line_width(2)
+            cr.rectangle(x, y, w, h)
+            cr.stroke()
+
+        # hint
+        cr.set_source_rgba(1, 1, 1, 0.9)
+        cr.select_font_face("Sans", 0, 0)
+        cr.set_font_size(16)
+        cr.move_to(24, 36)
+        cr.show_text("Arrastra para seleccionar · Enter/clic suelto guarda · Esc cancela")
+        return False
+
+    def on_press(self, _w, event):
+        if event.button == 1:
+            # map window coords -> image coords
+            alloc = self.drawing.get_allocation()
+            sx = self.pixbuf.get_width() / max(1, alloc.width)
+            sy = self.pixbuf.get_height() / max(1, alloc.height)
+            self.start = (event.x * sx, event.y * sy)
+            self.cur = self.start
+            self.drawing.queue_draw()
+        return True
+
+    def on_motion(self, _w, event):
+        if self.start is not None and (event.state & Gdk.ModifierType.BUTTON1_MASK):
+            alloc = self.drawing.get_allocation()
+            sx = self.pixbuf.get_width() / max(1, alloc.width)
+            sy = self.pixbuf.get_height() / max(1, alloc.height)
+            self.cur = (event.x * sx, event.y * sy)
+            self.drawing.queue_draw()
+        return True
+
+    def on_release(self, _w, event):
+        if event.button == 1 and self.start is not None:
+            alloc = self.drawing.get_allocation()
+            sx = self.pixbuf.get_width() / max(1, alloc.width)
+            sy = self.pixbuf.get_height() / max(1, alloc.height)
+            self.cur = (event.x * sx, event.y * sy)
+            self.finish_crop()
+        return True
+
+    def on_key(self, _w, event):
+        key = Gdk.keyval_name(event.keyval) or ""
+        if key in ("Escape", "q"):
+            Gtk.main_quit()
+            return True
+        if key in ("Return", "KP_Enter"):
+            self.finish_crop()
+            return True
+        return False
+
+    def finish_crop(self):
+        rect = self._norm_rect()
+        if not rect:
+            return
+        x, y, w, h = rect
+        self.done_crop = self.pixbuf.new_subpixbuf(x, y, w, h).copy()
+        Gtk.main_quit()
+
+
+def save_dir() -> Path:
+    pictures = Path.home() / "Imágenes" / "Screenshots"
+    pictures.mkdir(parents=True, exist_ok=True)
+    return pictures
+
+
+def main() -> int:
+    try:
+        raw = portal_screenshot()
+    except Exception as e:
+        notify("Recorte falló", str(e))
+        print(f"portal error: {e}", file=sys.stderr)
+        return 1
+
+    try:
+        pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(raw))
+    except Exception as e:
+        notify("Recorte falló", f"No se pudo leer la captura: {e}")
+        return 1
+
+    win = SnipWindow(pixbuf)
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    win.present()
+    win.grab_focus()
+    Gtk.main()
+
+    crop = win.done_crop
+    # cleanup portal temp if under /tmp
+    try:
+        if str(raw).startswith("/tmp") or "Screenshot" in raw.name:
+            # keep portal file only if we cancel without crop; remove always after
+            raw.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+    if crop is None:
+        notify("Recorte", "Cancelado")
+        return 0
+
+    out = save_dir() / f"Recorte_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.png"
+    crop.savev(str(out), "png", [], [])
+
+    # clipboard
+    try:
+        subprocess.run(
+            ["wl-copy", "--type", "image/png"],
+            input=out.read_bytes(),
+            check=False,
+        )
+    except Exception:
+        pass
+
+    notify("Recorte guardado", str(out))
+    print(out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
