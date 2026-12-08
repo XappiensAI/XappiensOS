@@ -19,6 +19,9 @@ from clipboard_history import History, MAX_ITEM_BYTES
 
 APP_ID = "org.xappiens.ClipboardHistory"
 PROGRAM = str(Path(__file__).resolve())
+# Tiempo para que COSMIC devuelva el foco a la ventana anterior tras ocultar
+# el popup; con 180 ms el atajo de pegado a veces llegaba sin destinatario.
+PASTE_DELAY_MS = 300
 
 
 class ClipboardHistory(Gtk.Application):
@@ -35,9 +38,15 @@ class ClipboardHistory(Gtk.Application):
         self.captures = {}
         self.stopping = False
         self.status = ""
+        self.watch_timer = 0
+        # Las invocaciones de wl-paste --watch nunca deben convertirse en el
+        # demonio: si no hay ninguno, descartan la copia y terminan.
+        self.capture_only = False
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
+        if self.capture_only:
+            return
         self.hold()
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.stop)
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self.stop)
@@ -53,7 +62,9 @@ class ClipboardHistory(Gtk.Application):
         self.cancel_paste()
         for capture in list(self.captures.values()):
             capture["cancel"].cancel()
-        GLib.source_remove(self.watch_timer)
+        if self.watch_timer:
+            GLib.source_remove(self.watch_timer)
+            self.watch_timer = 0
         for watcher in self.watchers.values():
             if watcher.poll() is None:
                 watcher.terminate()
@@ -86,6 +97,8 @@ class ClipboardHistory(Gtk.Application):
         if args[:1] == ["--capture"]:
             if len(args) != 2 or args[1] not in ("text", "image"):
                 return 2
+            if not command.get_is_remote():
+                return 0
             if command.getenv("CLIPBOARD_STATE") in ("sensitive", "nil", "clear"):
                 return 0
             self.read_capture(command, args[1])
@@ -196,11 +209,13 @@ class ClipboardHistory(Gtk.Application):
         title.get_style_context().add_class("title")
         header.pack_start(title, True, True, 0)
         clear = Gtk.Button(label="Vaciar")
-        clear.set_tooltip_text("Borrar el historial de esta sesión")
+        # Sin tooltips: en una superficie layer-shell de GTK 3 el tooltip puede
+        # mapearse mientras se oculta el popup y tumbar el proceso (SIGSEGV).
+        clear.get_accessible().set_description("Borrar el historial de esta sesión")
         clear.connect("clicked", self.clear_history)
         header.pack_start(clear, False, False, 0)
         close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.BUTTON)
-        close.set_tooltip_text("Cerrar (Esc)")
+        close.get_accessible().set_name("Cerrar (Esc)")
         close.connect("clicked", lambda *_: self.hide())
         header.pack_start(close, False, False, 0)
         layout.pack_start(header, False, False, 0)
@@ -364,7 +379,7 @@ class ClipboardHistory(Gtk.Application):
         self.history.add(entry.mime, entry.data)
         self.hide()
         # Unmapping the exclusive layer restores the previously focused client.
-        self.pending_paste = GLib.timeout_add(180, self.paste)
+        self.pending_paste = GLib.timeout_add(PASTE_DELAY_MS, self.paste)
 
     def paste(self):
         self.pending_paste = 0
@@ -408,7 +423,9 @@ def main():
             return 1
         if started.returncode:
             return 1
-    return ClipboardHistory().run(sys.argv)
+    app = ClipboardHistory()
+    app.capture_only = sys.argv[1:2] == ["--capture"]
+    return app.run(sys.argv)
 
 
 if __name__ == "__main__":

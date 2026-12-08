@@ -36,14 +36,9 @@ if [ -z "${VERSION:-}" ]; then
     fi
 fi
 OUT="${OUT:-$REPO/build/packages}"
-# Sin identidad de git (CI, equipos nuevos) se usa la del proyecto.
-git_name="$(git -C "$REPO" config user.name 2>/dev/null || true)"
-git_email="$(git -C "$REPO" config user.email 2>/dev/null || true)"
-if [ -n "$git_name" ] && [ -n "$git_email" ]; then
-    MAINTAINER="${MAINTAINER:-$git_name <$git_email>}"
-else
-    MAINTAINER="${MAINTAINER:-XappiensOS <xappiensos@users.noreply.github.com>}"
-fi
+# Identidad fija del proyecto: nunca la de git de quien construye, que acabaría
+# en el control de los .deb y en /var/lib/dpkg/status de la ISO publicada.
+MAINTAINER="${MAINTAINER:-XappiensOS <xappiensos@users.noreply.github.com>}"
 
 command -v dpkg-deb >/dev/null || { echo "Falta dpkg-deb" >&2; exit 1; }
 
@@ -135,7 +130,7 @@ EOF
 
 maintainer_scripts "$REPO/packaging/$PKG" "$ROOT"
 finish "$PKG" "$ROOT" \
-    "pop-default-settings, plymouth, initramfs-tools | dracut, python3-gi, gir1.2-gtk-3.0, gir1.2-gtklayershell-0.1, wl-clipboard, libwayland-client0, libxkbcommon0, xkb-data" \
+    "pop-default-settings, plymouth, initramfs-tools | dracut, python3-gi, python3-gi-cairo, gir1.2-gtk-3.0, gir1.2-gtklayershell-0.1, wl-clipboard, libwayland-client0, libxkbcommon0, xkb-data" \
     "identidad y ajustes por defecto de $DISTRO_NAME" \
 " Convierte un Pop!_OS $DISTRO_VERSION instalado en $DISTRO_NAME sin reinstalar:
  nombre y versión del sistema (os-release, lsb-release, issue), pantalla de

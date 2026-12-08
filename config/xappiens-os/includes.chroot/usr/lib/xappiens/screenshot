@@ -21,6 +21,7 @@ import time
 APP = "Captura"
 COSMIC_SCREENSHOT = "cosmic-screenshot"
 PORTAL_COSMIC = "/usr/libexec/xdg-desktop-portal-cosmic"
+PORTAL_COSMIC_UNIT = "org.freedesktop.impl.portal.desktop.cosmic.service"
 
 
 def notify(title: str, body: str) -> None:
@@ -78,6 +79,21 @@ def portal_cosmic_running() -> bool:
 
 def restart_portal_cosmic() -> None:
     """Reinicia el backend de captura de COSMIC sin tumbar la sesión."""
+    # El portal es una unidad de systemd --user: reiniciarla ahí evita dejar
+    # un proceso huérfano fuera de su control que compita por el nombre D-Bus.
+    try:
+        restarted = subprocess.run(
+            ["systemctl", "--user", "restart", PORTAL_COSMIC_UNIT],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        if restarted.returncode == 0:
+            time.sleep(0.6)
+            return
+    except (OSError, subprocess.TimeoutExpired):
+        pass
     subprocess.run(
         ["pkill", "-f", r"/usr/libexec/xdg-desktop-portal-cosmic"],
         check=False,

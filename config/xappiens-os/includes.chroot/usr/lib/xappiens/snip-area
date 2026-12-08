@@ -1,272 +1,493 @@
 #!/usr/bin/python3
-"""Recorte de área para COSMIC en XappiensOS.
+"""Recorte de área para COSMIC en XappiensOS (Super + Mayús + S).
 
-Flameshot y grim no sirven aquí: COSMIC no expone wlr-screencopy. Se captura
-la pantalla con el portal xdg-desktop y se recorta arrastrando un rectángulo.
+Flameshot y grim no sirven aquí: COSMIC no expone wlr-screencopy. Se pide una
+captura al portal xdg-desktop, se muestra congelada en una capa superpuesta por
+monitor y se recorta arrastrando un rectángulo. El recorte se copia al
+portapapeles como PNG y se guarda en Imágenes/Screenshots.
+
+Nunca debe quedar una capa a pantalla completa sin respuesta: se comprueba
+antes que PyGObject puede dibujar con cairo, cualquier excepción cierra el
+recorte, Esc y el botón derecho cancelan, y hay un límite de tiempo.
 """
+
 from __future__ import annotations
 
 import os
+from datetime import datetime
+from pathlib import Path
+import secrets
 import subprocess
 import sys
 import tempfile
-import time
-import urllib.parse
-from datetime import datetime
-from pathlib import Path
+import traceback
 
-import dbus
-from dbus.mainloop.glib import DBusGMainLoop
 import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk  # noqa: E402
+
+
+APP = "Recorte"
+PORTAL_BUS = "org.freedesktop.portal.Desktop"
+PORTAL_PATH = "/org/freedesktop/portal/desktop"
+PORTAL_TIMEOUT_S = 20
+# Si nadie termina el recorte, la capa se retira sola.
+IDLE_LIMIT_S = 180
+MIN_SIZE = 2
+HINT = "Arrastra para recortar · Enter copia · Esc o clic derecho cancela"
 
 
 def notify(title: str, body: str) -> None:
     try:
-        subprocess.run(["notify-send", "-a", "Recorte", title, body], check=False)
-    except Exception:
+        subprocess.run(
+            ["notify-send", "-a", APP, title, body],
+            check=False,
+            timeout=5,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired):
         pass
 
 
-def portal_screenshot(timeout_s: float = 20.0) -> Path:
-    DBusGMainLoop(set_as_default=True)
-    bus = dbus.SessionBus()
-    portal = bus.get_object(
-        "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"
-    )
-    iface = dbus.Interface(portal, "org.freedesktop.portal.Screenshot")
-    opts = dbus.Dictionary(
-        {"interactive": dbus.Boolean(False), "modal": dbus.Boolean(False)},
-        signature="sv",
-    )
-    req_path = iface.Screenshot("", opts)
-    req = bus.get_object("org.freedesktop.portal.Desktop", req_path)
+def cairo_problem() -> str | None:
+    """Sin python3-gi-cairo la capa se queda en blanco: compruébalo antes."""
+    try:
+        gi.require_foreign("cairo")
+        import cairo  # noqa: F401
+    except ImportError:
+        return "Falta el paquete python3-gi-cairo; instálalo y vuelve a probar."
+    return None
 
-    result: dict = {"done": False, "response": None, "results": None}
 
-    def on_response(response, results):
-        result["done"] = True
-        result["response"] = int(response)
-        result["results"] = {str(k): results[k] for k in results.keys()}
+def layer_shell():
+    try:
+        gi.require_version("GtkLayerShell", "0.1")
+        from gi.repository import GtkLayerShell
+    except (ImportError, ValueError):
+        return None
+    try:
+        return GtkLayerShell if GtkLayerShell.is_supported() else None
+    except AttributeError:  # gtk-layer-shell < 0.6
+        return GtkLayerShell
+
+
+def request_path(unique_name: str, token: str) -> str:
+    sender = unique_name.lstrip(":").replace(".", "_")
+    return f"{PORTAL_PATH}/request/{sender}/{token}"
+
+
+def uri_to_path(uri: str) -> Path:
+    if not uri.startswith("file://"):
+        raise RuntimeError(f"El portal no devolvió un fichero local: {uri!r}")
+    path = Gio.File.new_for_uri(uri).get_path()
+    if not path or not Path(path).is_file():
+        raise RuntimeError(f"No existe la captura del portal: {uri}")
+    return Path(path)
+
+
+def portal_screenshot(timeout_s: int = PORTAL_TIMEOUT_S) -> Path:
+    """Captura sin diálogo con org.freedesktop.portal.Screenshot."""
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+    token = "xappiens_snip_" + secrets.token_hex(8)
+    handle = request_path(bus.get_unique_name(), token)
+    loop = GLib.MainLoop()
+    state: dict = {}
+
+    def on_response(_conn, _sender, _path, _iface, _signal, params):
+        state["response"], state["results"] = params.unpack()
         loop.quit()
 
-    req.connect_to_signal(
-        "Response", on_response, dbus_interface="org.freedesktop.portal.Request"
-    )
-    loop = GLib.MainLoop()
-    GLib.timeout_add(int(timeout_s * 1000), loop.quit)
-    loop.run()
+    def on_timeout():
+        state["timeout"] = True
+        loop.quit()
+        return GLib.SOURCE_REMOVE
 
-    if not result["done"]:
-        raise RuntimeError("Timeout esperando la captura del portal")
-    if result["response"] != 0:
-        raise RuntimeError("Captura cancelada o denegada por el portal")
-    uri = str(result["results"].get("uri", ""))
-    if not uri.startswith("file://"):
-        raise RuntimeError(f"Portal no devolvió fichero: {result['results']!r}")
-    parsed = urllib.parse.urlparse(uri)
-    path = Path(urllib.parse.unquote(parsed.path)).resolve()
-    if not path.is_file():
-        raise RuntimeError(f"No existe la captura: {path}")
-    return path
+    # Suscribirse antes de llamar evita perder una respuesta inmediata.
+    subscription = bus.signal_subscribe(
+        PORTAL_BUS, "org.freedesktop.portal.Request", "Response", handle,
+        None, Gio.DBusSignalFlags.NONE, on_response,
+    )
+    try:
+        options = {
+            "handle_token": GLib.Variant("s", token),
+            "interactive": GLib.Variant("b", False),
+            "modal": GLib.Variant("b", False),
+        }
+        bus.call_sync(
+            PORTAL_BUS, PORTAL_PATH, "org.freedesktop.portal.Screenshot",
+            "Screenshot", GLib.Variant("(sa{sv})", ("", options)),
+            GLib.VariantType("(o)"), Gio.DBusCallFlags.NONE,
+            timeout_s * 1000, None,
+        )
+        timer = GLib.timeout_add_seconds(timeout_s, on_timeout)
+        loop.run()
+        if not state.get("timeout"):
+            GLib.source_remove(timer)
+    finally:
+        bus.signal_unsubscribe(subscription)
+
+    if "response" not in state:
+        raise RuntimeError("El portal de capturas no respondió a tiempo")
+    if state["response"] != 0:
+        raise RuntimeError("El portal canceló o denegó la captura")
+    return uri_to_path(str(state["results"].get("uri", "")))
+
+
+def discard_portal_file(path: Path) -> None:
+    """Borra la captura completa sólo si el portal la dejó en un temporal."""
+    temp_dirs = {Path(tempfile.gettempdir()).resolve()}
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        temp_dirs.add(Path(runtime).resolve())
+    try:
+        if path.resolve().parent in temp_dirs:
+            path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def output_dir() -> Path:
+    pictures = GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_PICTURES)
+    home = Path.home()
+    base = Path(pictures) if pictures and Path(pictures) != home else None
+    if base is None:
+        for name in ("Imágenes", "Images", "Pictures"):
+            if (home / name).is_dir():
+                base = home / name
+                break
+        else:
+            base = home / "Imágenes"
+    target = base / "Screenshots"
+    target.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def monitor_regions(geometries, image_w: int, image_h: int, fallback: int = 0):
+    """Reparte la captura entre monitores: [(índice, x, y, ancho, alto)].
+
+    El portal devuelve un único lienzo que cubre la caja de todos los monitores
+    en coordenadas lógicas, escalado de forma uniforme. Si las proporciones no
+    cuadran (no sabemos cómo se compuso), se muestra entera en un monitor.
+    """
+    if not geometries:
+        return [(fallback, 0.0, 0.0, float(image_w), float(image_h))]
+    x0 = min(g[0] for g in geometries)
+    y0 = min(g[1] for g in geometries)
+    x1 = max(g[0] + g[2] for g in geometries)
+    y1 = max(g[1] + g[3] for g in geometries)
+    fx = image_w / max(1, x1 - x0)
+    fy = image_h / max(1, y1 - y0)
+    if len(geometries) == 1 or abs(fx - fy) > 0.02 * max(fx, fy):
+        return [(fallback, 0.0, 0.0, float(image_w), float(image_h))]
+    return [
+        (i, (x - x0) * fx, (y - y0) * fy, w * fx, h * fy)
+        for i, (x, y, w, h) in enumerate(geometries)
+    ]
+
+
+def normalize(start, end, bounds):
+    """Rectángulo entero (x, y, ancho, alto) dentro de bounds, o None."""
+    if start is None or end is None:
+        return None
+    bx, by, bw, bh = bounds
+    left = max(bx, min(start[0], end[0]))
+    top = max(by, min(start[1], end[1]))
+    right = min(bx + bw, max(start[0], end[0]))
+    bottom = min(by + bh, max(start[1], end[1]))
+    x, y = int(round(left)), int(round(top))
+    w, h = int(round(right)) - x, int(round(bottom)) - y
+    if w < MIN_SIZE or h < MIN_SIZE:
+        return None
+    return x, y, w, h
+
+
+class Snip:
+    """Estado compartido por las capas de todos los monitores."""
+
+    def __init__(self, pixbuf: GdkPixbuf.Pixbuf):
+        import cairo
+
+        self.cairo = cairo
+        self.pixbuf = pixbuf
+        self.surface = Gdk.cairo_surface_create_from_pixbuf(pixbuf, 1, None)
+        self.windows: list[SnipWindow] = []
+        self.active = None  # ventana en la que empezó el arrastre
+        self.start = self.end = None
+        self.crop: GdkPixbuf.Pixbuf | None = None
+        self.error: str | None = None
+        self.finished = False
+
+    def selection(self):
+        if self.active is None:
+            return None
+        return normalize(self.start, self.end, self.active.region)
+
+    def accept(self):
+        rect = self.selection()
+        if rect is None:
+            return
+        x, y, w, h = rect
+        x = min(max(0, x), self.pixbuf.get_width() - 1)
+        y = min(max(0, y), self.pixbuf.get_height() - 1)
+        w = min(w, self.pixbuf.get_width() - x)
+        h = min(h, self.pixbuf.get_height() - y)
+        self.crop = self.pixbuf.new_subpixbuf(x, y, w, h).copy()
+        self.close()
+
+    def fail(self, message: str):
+        if self.error is None:
+            self.error = message
+        self.close()
+
+    def close(self):
+        if self.finished:
+            return
+        self.finished = True
+        for window in self.windows:
+            window.hide()
+        Gtk.main_quit()
 
 
 class SnipWindow(Gtk.Window):
-    def __init__(self, pixbuf: GdkPixbuf.Pixbuf):
-        super().__init__(type=Gtk.WindowType.TOPLEVEL)
-        self.pixbuf = pixbuf
-        self.start = None  # (x, y)
-        self.cur = None
-        self.done_crop = None  # GdkPixbuf
-
+    def __init__(self, snip: Snip, monitor, region, layer):
+        super().__init__(type=Gtk.WindowType.TOPLEVEL, title="Recorte de área")
+        self.snip = snip
+        self.region = region  # (x, y, ancho, alto) en píxeles de la captura
         self.set_decorated(False)
         self.set_skip_taskbar_hint(True)
-        self.set_keep_above(True)
-        self.fullscreen()
         self.set_app_paintable(True)
+        if layer is not None:
+            # Capa superpuesta: no la mosaiquea COSMIC y recibe el teclado.
+            layer.init_for_window(self)
+            layer.set_namespace(self, "xappiens-snip-area")
+            layer.set_layer(self, layer.Layer.OVERLAY)
+            layer.set_keyboard_mode(self, layer.KeyboardMode.EXCLUSIVE)
+            layer.set_exclusive_zone(self, -1)
+            if monitor is not None:
+                layer.set_monitor(self, monitor)
+            for edge in (layer.Edge.TOP, layer.Edge.BOTTOM,
+                         layer.Edge.LEFT, layer.Edge.RIGHT):
+                layer.set_anchor(self, edge, True)
+        else:
+            self.set_keep_above(True)
+            if monitor is not None:
+                geometry = monitor.get_geometry()
+                self.move(geometry.x, geometry.y)
+                self.set_default_size(geometry.width, geometry.height)
+            self.fullscreen()
 
-        self.drawing = Gtk.DrawingArea()
-        self.drawing.connect("draw", self.on_draw)
-        self.add(self.drawing)
-
-        self.add_events(
+        self.set_events(
             Gdk.EventMask.BUTTON_PRESS_MASK
             | Gdk.EventMask.BUTTON_RELEASE_MASK
             | Gdk.EventMask.POINTER_MOTION_MASK
             | Gdk.EventMask.KEY_PRESS_MASK
         )
+        self.connect("draw", self.on_draw)
         self.connect("button-press-event", self.on_press)
         self.connect("button-release-event", self.on_release)
         self.connect("motion-notify-event", self.on_motion)
         self.connect("key-press-event", self.on_key)
-        self.set_can_focus(True)
+        self.connect("delete-event", lambda *_: self.snip.close() or True)
+        self.connect("realize", self.on_realize)
 
-    def _norm_rect(self):
-        if not self.start or not self.cur:
-            return None
-        x0, y0 = self.start
-        x1, y1 = self.cur
-        x = int(min(x0, x1))
-        y = int(min(y0, y1))
-        w = int(abs(x1 - x0))
-        h = int(abs(y1 - y0))
-        if w < 2 or h < 2:
-            return None
-        # clamp to image
-        x = max(0, min(x, self.pixbuf.get_width() - 1))
-        y = max(0, min(y, self.pixbuf.get_height() - 1))
-        w = min(w, self.pixbuf.get_width() - x)
-        h = min(h, self.pixbuf.get_height() - y)
-        return x, y, w, h
+    def on_realize(self, _widget):
+        cursor = Gdk.Cursor.new_from_name(self.get_display(), "crosshair")
+        if cursor is not None:
+            self.get_window().set_cursor(cursor)
 
-    def on_draw(self, _widget, cr):
-        # scale if window size != pixbuf (should match fullscreen)
-        alloc = self.drawing.get_allocation()
+    # Coordenadas de la ventana <-> píxeles de la captura.
+    def factors(self):
+        alloc = self.get_allocation()
+        return (max(1, alloc.width) / self.region[2],
+                max(1, alloc.height) / self.region[3])
+
+    def to_image(self, x, y):
+        sx, sy = self.factors()
+        return self.region[0] + x / sx, self.region[1] + y / sy
+
+    def to_widget(self, rect):
+        sx, sy = self.factors()
+        x, y, w, h = rect
+        return ((x - self.region[0]) * sx, (y - self.region[1]) * sy, w * sx, h * sy)
+
+    def paint_capture(self, cr):
+        sx, sy = self.factors()
         cr.save()
-        sx = alloc.width / max(1, self.pixbuf.get_width())
-        sy = alloc.height / max(1, self.pixbuf.get_height())
         cr.scale(sx, sy)
-        Gdk.cairo_set_source_pixbuf(cr, self.pixbuf, 0, 0)
+        cr.set_source_surface(self.snip.surface, -self.region[0], -self.region[1])
+        cr.get_source().set_filter(self.snip.cairo.FILTER_GOOD)
         cr.paint()
         cr.restore()
 
-        # dim overlay
+    def on_draw(self, _widget, cr):
+        self.paint_capture(cr)
         cr.set_source_rgba(0, 0, 0, 0.45)
         cr.paint()
-
-        rect = self._norm_rect()
+        rect = self.snip.selection() if self.snip.active is self else None
         if rect:
-            x, y, w, h = rect
-            x, y, w, h = x * sx, y * sy, w * sx, h * sy
-            # clear dim inside selection by redrawing crop
+            x, y, w, h = self.to_widget(rect)
             cr.save()
             cr.rectangle(x, y, w, h)
             cr.clip()
-            cr.scale(sx, sy)
-            Gdk.cairo_set_source_pixbuf(cr, self.pixbuf, 0, 0)
-            cr.paint()
+            self.paint_capture(cr)
             cr.restore()
-            # border
             cr.set_source_rgb(0.12, 0.55, 1.0)
             cr.set_line_width(2)
             cr.rectangle(x, y, w, h)
             cr.stroke()
-
-        # hint
+            label = f"{rect[2]} × {rect[3]}"
+            cr.set_font_size(14)
+            cr.move_to(x + 6, max(18, y - 8))
+            cr.set_source_rgba(1, 1, 1, 0.95)
+            cr.show_text(label)
         cr.set_source_rgba(1, 1, 1, 0.9)
-        cr.select_font_face("Sans", 0, 0)
         cr.set_font_size(16)
         cr.move_to(24, 36)
-        cr.show_text("Arrastra para seleccionar · Enter/clic suelto guarda · Esc cancela")
-        return False
-
-    def on_press(self, _w, event):
-        if event.button == 1:
-            # map window coords -> image coords
-            alloc = self.drawing.get_allocation()
-            sx = self.pixbuf.get_width() / max(1, alloc.width)
-            sy = self.pixbuf.get_height() / max(1, alloc.height)
-            self.start = (event.x * sx, event.y * sy)
-            self.cur = self.start
-            self.drawing.queue_draw()
+        cr.show_text(HINT)
         return True
 
-    def on_motion(self, _w, event):
-        if self.start is not None and (event.state & Gdk.ModifierType.BUTTON1_MASK):
-            alloc = self.drawing.get_allocation()
-            sx = self.pixbuf.get_width() / max(1, alloc.width)
-            sy = self.pixbuf.get_height() / max(1, alloc.height)
-            self.cur = (event.x * sx, event.y * sy)
-            self.drawing.queue_draw()
+    def on_press(self, _widget, event):
+        if event.button == 3:
+            self.snip.close()
+        elif event.button == 1:
+            for window in self.snip.windows:
+                if window is not self:
+                    window.queue_draw()
+            self.snip.active = self
+            self.snip.start = self.snip.end = self.to_image(event.x, event.y)
+            self.queue_draw()
         return True
 
-    def on_release(self, _w, event):
-        if event.button == 1 and self.start is not None:
-            alloc = self.drawing.get_allocation()
-            sx = self.pixbuf.get_width() / max(1, alloc.width)
-            sy = self.pixbuf.get_height() / max(1, alloc.height)
-            self.cur = (event.x * sx, event.y * sy)
-            self.finish_crop()
+    def on_motion(self, _widget, event):
+        if self.snip.active is self and event.state & Gdk.ModifierType.BUTTON1_MASK:
+            self.snip.end = self.to_image(event.x, event.y)
+            self.queue_draw()
         return True
 
-    def on_key(self, _w, event):
-        key = Gdk.keyval_name(event.keyval) or ""
-        if key in ("Escape", "q"):
-            Gtk.main_quit()
-            return True
-        if key in ("Return", "KP_Enter"):
-            self.finish_crop()
-            return True
-        return False
+    def on_release(self, _widget, event):
+        if event.button == 1 and self.snip.active is self:
+            self.snip.end = self.to_image(event.x, event.y)
+            if self.snip.selection():
+                self.snip.accept()
+            else:
+                self.queue_draw()
+        return True
 
-    def finish_crop(self):
-        rect = self._norm_rect()
-        if not rect:
-            return
-        x, y, w, h = rect
-        self.done_crop = self.pixbuf.new_subpixbuf(x, y, w, h).copy()
-        Gtk.main_quit()
+    def on_key(self, _widget, event):
+        if event.keyval == Gdk.KEY_Escape:
+            self.snip.close()
+        elif event.keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self.snip.accept()
+        return True
 
 
-def save_dir() -> Path:
-    pictures = Path.home() / "Imágenes" / "Screenshots"
-    pictures.mkdir(parents=True, exist_ok=True)
-    return pictures
+def show_overlay(pixbuf: GdkPixbuf.Pixbuf) -> Snip:
+    snip = Snip(pixbuf)
 
+    def excepthook(kind, value, tb):
+        traceback.print_exception(kind, value, tb)
+        snip.fail(f"{kind.__name__}: {value}")
 
-def main() -> int:
-    try:
-        raw = portal_screenshot()
-    except Exception as e:
-        notify("Recorte falló", str(e))
-        print(f"portal error: {e}", file=sys.stderr)
-        return 1
+    # PyGObject informa de las excepciones de los callbacks con sys.excepthook:
+    # en lugar de seguir con una capa rota, se cierra el recorte.
+    sys.excepthook = excepthook
 
-    try:
-        pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(raw))
-    except Exception as e:
-        notify("Recorte falló", f"No se pudo leer la captura: {e}")
-        return 1
+    display = Gdk.Display.get_default()
+    monitors = [display.get_monitor(i) for i in range(display.get_n_monitors())]
+    geometries = []
+    for monitor in monitors:
+        g = monitor.get_geometry()
+        geometries.append((g.x, g.y, g.width, g.height))
+    primary = display.get_primary_monitor()
+    fallback = monitors.index(primary) if primary in monitors else 0
+    layer = layer_shell()
+    for index, *region in monitor_regions(
+        geometries, pixbuf.get_width(), pixbuf.get_height(), fallback
+    ):
+        monitor = monitors[index] if index < len(monitors) else None
+        window = SnipWindow(snip, monitor, tuple(region), layer)
+        snip.windows.append(window)
+        window.show_all()
+        window.present()
 
-    win = SnipWindow(pixbuf)
-    win.connect("destroy", Gtk.main_quit)
-    win.show_all()
-    win.present()
-    win.grab_focus()
+    GLib.timeout_add_seconds(IDLE_LIMIT_S, lambda: snip.close() or GLib.SOURCE_REMOVE)
     Gtk.main()
+    return snip
 
-    crop = win.done_crop
-    # cleanup portal temp if under /tmp
+
+def copy_png(data: bytes) -> bool:
     try:
-        if str(raw).startswith("/tmp") or "Screenshot" in raw.name:
-            # keep portal file only if we cancel without crop; remove always after
-            raw.unlink(missing_ok=True)
-    except Exception:
-        pass
-
-    if crop is None:
-        notify("Recorte", "Cancelado")
-        return 0
-
-    out = save_dir() / f"Recorte_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.png"
-    crop.savev(str(out), "png", [], [])
-
-    # clipboard
-    try:
-        subprocess.run(
+        result = subprocess.run(
             ["wl-copy", "--type", "image/png"],
-            input=out.read_bytes(),
+            input=data,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
             check=False,
         )
-    except Exception:
-        pass
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0
 
-    notify("Recorte guardado", str(out))
-    print(out)
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv:
+        print("Uso: snip-area", file=sys.stderr)
+        return 2
+    problem = cairo_problem()
+    if problem:
+        notify("Recorte no disponible", problem)
+        print(problem, file=sys.stderr)
+        return 1
+
+    try:
+        raw = portal_screenshot()
+    except (GLib.Error, RuntimeError) as error:
+        notify("Recorte falló", str(error))
+        print(f"portal: {error}", file=sys.stderr)
+        return 1
+    try:
+        pixbuf = GdkPixbuf.Pixbuf.new_from_file(str(raw))
+    except GLib.Error as error:
+        notify("Recorte falló", f"No se pudo leer la captura: {error.message}")
+        return 1
+    finally:
+        discard_portal_file(raw)
+
+    snip = show_overlay(pixbuf)
+    if snip.error:
+        notify("Recorte falló", snip.error)
+        return 1
+    if snip.crop is None:
+        return 0
+
+    ok, data = snip.crop.save_to_bufferv("png", [], [])
+    if not ok:
+        notify("Recorte falló", "No se pudo codificar el PNG")
+        return 1
+    copied = copy_png(data)
+    out = output_dir() / f"Recorte_{datetime.now():%Y-%m-%d_%H-%M-%S}.png"
+    try:
+        out.write_bytes(data)
+        saved = str(out)
+    except OSError as error:
+        saved = None
+        print(f"no se pudo guardar: {error}", file=sys.stderr)
+
+    if copied:
+        notify("Recorte copiado al portapapeles", saved or "No se pudo guardar el fichero")
+    elif saved:
+        notify("Recorte guardado", f"No se pudo copiar al portapapeles. {saved}")
+    else:
+        notify("Recorte falló", "No se pudo copiar ni guardar")
+        return 1
+    if saved:
+        print(saved)
     return 0
 
 

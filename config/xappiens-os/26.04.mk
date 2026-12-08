@@ -20,7 +20,7 @@ GRUB_THEME=xappiens
 GRUB_THEME_DIR=config/xappiens-os/grub-theme
 
 # Dependencias de las herramientas que añade el overlay de XappiensOS.
-XAPPIENS_PKGS=python3-gi gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1 wl-clipboard libwayland-client0 libxkbcommon0 xkb-data
+XAPPIENS_PKGS=python3-gi python3-gi-cairo gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1 wl-clipboard libwayland-client0 libxkbcommon0 xkb-data
 POST_DISTRO_PKGS+=$(XAPPIENS_PKGS)
 
 # La personalización (identidad del sistema, ajustes por defecto, etc.) se

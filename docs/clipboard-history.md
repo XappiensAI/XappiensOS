@@ -24,7 +24,7 @@ la entrada seleccionada. Las capturas que `wl-paste` marca con
 
 ## Instalación e integración
 
-La ISO instala `python3-gi`, GTK 3, GtkLayerShell, `wl-clipboard`,
+La ISO instala `python3-gi`, `python3-gi-cairo`, GTK 3, GtkLayerShell, `wl-clipboard`,
 `libwayland-client0`, `libxkbcommon0` y `xkb-data`. El pegado usa un pequeño cliente de
 teclado virtual Wayland con un mapa XKB completo.
 El paquete `xappiens-default-settings` declara las mismas dependencias y lleva
@@ -33,6 +33,14 @@ inicia `xappiens-clipboard-history.service` del usuario. El servicio ejecuta
 `/usr/lib/xappiens/clipboard-history --daemon`, sin abrir una ventana, y se
 detiene al cerrar la sesión incluso si el gestor del usuario sigue activo.
 El mismo programa sin argumentos abre o cierra el diálogo.
+
+El servicio sólo se reinicia tras un cierre anómalo (señal o volcado) y con un
+límite de cinco arranques por minuto: si el compositor desaparece, el proceso
+sale con error y no entra en bucle; Super + V lo vuelve a arrancar. Las
+invocaciones `--capture` que lanza `wl-paste --watch` nunca se convierten en
+demonio: si no hay historial en marcha, descartan la copia y terminan. El
+popup no usa tooltips, porque en una superficie layer-shell de GTK 3 podían
+mapearse mientras se ocultaba y tumbar el proceso, perdiendo el historial.
 
 `configure-desktop` copia la configuración de atajos distribuida por COSMIC y
 añade Super + V, además de las capturas de pantalla (Impr Pant fiable, Mayús +

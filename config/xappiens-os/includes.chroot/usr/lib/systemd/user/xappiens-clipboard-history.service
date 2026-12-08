@@ -3,10 +3,17 @@ Description=Historial del portapapeles de sesión de XappiensOS
 BindsTo=cosmic-session.target
 PartOf=cosmic-session.target
 After=cosmic-session.target
+# Si el compositor desaparece el proceso sale con error: no insistir en bucle.
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=dbus
 BusName=org.xappiens.ClipboardHistory
 ExecStart=/usr/lib/xappiens/clipboard-history --daemon
-Restart=on-failure
+# Sólo se reinicia tras un cierre anómalo (señal, volcado). Al cerrar sesión o
+# caer el compositor sale con código 1 y Super+V lo vuelve a arrancar.
+Restart=on-abnormal
+# Nunca recurrir a XWayland (DISPLAY=:1 caducado tras cerrar sesión).
+Environment=GDK_BACKEND=wayland
 RestartSec=2
