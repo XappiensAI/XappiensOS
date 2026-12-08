@@ -32,7 +32,8 @@ config/
   pop-os/26.04.mk           # configuración original de Pop!_OS (upstream, no tocar)
   xappiens-os/
     26.04.mk                # nuestra configuración: hereda de Pop y sobrescribe
-    includes.chroot/        # ficheros que se copian al sistema instalado
+    includes.chroot/        # ficheros del sistema instalado; viajan en el
+                            # paquete xappiens-default-settings
     includes.live/          # ficheros sólo para la sesión live (opcional)
     hooks/chroot/*.sh       # scripts ejecutados dentro del chroot del sistema
     hooks/live/*.sh         # scripts ejecutados dentro del chroot live
@@ -78,7 +79,8 @@ que las versiones nuevas de debootstrap.
   ilustraciones y el nombre "Instalar XappiensOS". Al instalar, el propio
   instalador lo purga junto con `pop-installer`.
 - **Logo** `distributor-logo-xappiens` (`LOGO=` de os-release), que sustituye
-  al de Pop!_OS en su tema de iconos (`hooks/chroot/50-logo.sh`).
+  al de Pop!_OS en su tema de iconos (`/usr/lib/xappiens/set-logo`, desde el
+  postinst de `xappiens-default-settings`).
 - **Nombre del equipo**: `pop-installer` fija `pop-os`; el sistema instalado lo
   cambia por `xappiens-os` en el primer arranque (`xappiens-hostname.service`).
 - **Identidad e instalador**: el motor del instalador (distinst) lee

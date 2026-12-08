@@ -3,6 +3,8 @@
 set -e
 
 refresh_initramfs() {
+    # Al construir la ISO el initramfs se regenera después (etapa live).
+    [ "${XAPPIENS_NO_INITRAMFS:-0}" = 1 ] && return 0
     # En Pop!_OS, update-initramfs también copia el initramfs a la partición
     # EFI (ganchos de kernelstub / systemd-boot), así que la nueva pantalla de
     # arranque se ve en el siguiente reinicio.
@@ -26,7 +28,11 @@ case "$1" in
             systemctl daemon-reload || true
         fi
         systemctl enable xappiens-bt-quirks.service >/dev/null 2>&1 || true
-        /usr/lib/xappiens/bt-quirks || true
+        # En la construcción de la ISO /sys es el del equipo que construye: no
+        # se aplica su hardware a la imagen; el servicio lo hará al arrancar.
+        if [ "${XAPPIENS_IMAGE_BUILD:-0}" != 1 ]; then
+            /usr/lib/xappiens/bt-quirks || true
+        fi
         if [ -L /etc/wireplumber/wireplumber.conf.d/50-xappiens-mt7925-hfp.conf ]; then
             echo "Perfil de llamadas Bluetooth para MediaTek MT7925 activado:"
             echo "  se aplica al volver a iniciar sesión (o: systemctl --user restart wireplumber)."

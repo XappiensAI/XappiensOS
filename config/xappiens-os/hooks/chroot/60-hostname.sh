@@ -4,5 +4,4 @@
 # del sistema instalado (ver /usr/lib/xappiens/default-hostname).
 set -euo pipefail
 
-chmod 0755 /usr/lib/xappiens/default-hostname
 systemctl enable xappiens-hostname.service

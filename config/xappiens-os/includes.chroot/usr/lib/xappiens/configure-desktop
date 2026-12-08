@@ -65,17 +65,33 @@ def generated_target(destination):
     return target
 
 
+def withdraw(destination):
+    """Retira la copia generada para que COSMIC use sus propios ficheros."""
+    try:
+        remove(destination)
+    except (OSError, ValueError):
+        pass
+
+
 def configure(source, destination):
     original = (source / "defaults").read_text(encoding="utf-8").rstrip()
     if not original.startswith("{") or not original.endswith("}"):
-        raise ValueError("ha cambiado el formato de los atajos de COSMIC")
+        # Una copia antigua ocultaría todos los atajos nuevos de COSMIC (se lee
+        # el primer v1 de XDG_DATA_DIRS): mejor perder sólo los nuestros.
+        withdraw(destination)
+        raise ValueError("ha cambiado el formato de los atajos de COSMIC; "
+                         "se usan los de COSMIC sin los de XappiensOS")
     body = original[:-1].rstrip()
     if not body.endswith(("{", ",")):
         body += ","
     defaults = body + "\n" + BINDING + SCREENSHOT_BINDINGS + "}\n"
-    actions = patch_system_actions(
-        (source / "system_actions").read_text(encoding="utf-8")
-    )
+    actions = (source / "system_actions").read_text(encoding="utf-8")
+    try:
+        actions = patch_system_actions(actions)
+    except ValueError as error:
+        # Impr Pant queda con la acción de COSMIC; el resto sí se publica.
+        print(f"AVISO: {error}; Impr Pant usará la acción de COSMIC",
+              file=sys.stderr)
     previous = generated_target(destination)
     # No hay cambios: evita crear generaciones y modificar el enlace en cada apt.
     source_files = {p.name: p.read_bytes() for p in source.iterdir() if p.is_file()}

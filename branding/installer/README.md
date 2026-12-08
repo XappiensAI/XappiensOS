@@ -70,8 +70,9 @@ clase (`try-install`, `language`, `keyboard`, `disks`, `encrypt`, `progress`,
 ## Integración en la ISO
 
 1. `build.sh` construye los paquetes (`packaging/build-deb.sh`).
-2. Etapa chroot: el overlay copia el logo; `hooks/chroot/50-logo.sh` desvía el
-   de Pop y `60-hostname.sh` activa el servicio del nombre del equipo.
+2. Etapa chroot: `hooks/chroot/05-default-settings.sh` instala
+   `xappiens-default-settings`, cuyo postinst desvía el logo de Pop, y
+   `60-hostname.sh` activa el servicio del nombre del equipo.
 3. Etapa live: `hooks/live/10-installer.sh` instala
    `xappiens-installer-branding`. Al estar sólo en la live, figura en
    `filesystem.manifest-remove` y el instalador lo purga del sistema instalado.

@@ -14,7 +14,18 @@ CONF="$3"
 OVERLAY="$CONF/includes.$STAGE"
 HOOKS="$CONF/hooks/$STAGE"
 
-if [ -d "$OVERLAY" ]; then
+# El overlay del sistema instalado viaja dentro de xappiens-default-settings
+# (packaging/build-deb.sh lo empaqueta desde includes.chroot) y lo instala
+# hooks/chroot/05-default-settings.sh: así los ficheros pertenecen a un paquete
+# que APT actualiza y puede desinstalar. Sólo se copia en crudo sin ese paquete.
+packaged_overlay() {
+    [ "$STAGE" = chroot ] && [ -n "${XAPPIENS_PACKAGES:-}" ] \
+        && compgen -G "$XAPPIENS_PACKAGES/xappiens-default-settings_*_all.deb" >/dev/null
+}
+
+if [ -d "$OVERLAY" ] && packaged_overlay; then
+    echo "==> [xappiens:$STAGE] overlay empaquetado en xappiens-default-settings"
+elif [ -d "$OVERLAY" ]; then
     echo "==> [xappiens:$STAGE] overlay $OVERLAY"
     # Permisos normalizados (755 dirs / 644 ficheros): el repositorio puede
     # estar en un sistema de ficheros sin permisos POSIX (NTFS, exFAT...).

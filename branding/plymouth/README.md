@@ -54,12 +54,15 @@ branding/plymouth/test-local.sh 10 --password
 ```
 
 Muestra la pantalla 10 segundos (con `--password`, también el diálogo de
-contraseña) y luego deja el tema que había.
+contraseña). Usa una copia temporal llamada `xappiens-prueba`, elegida con
+`plymouth.theme=` en una línea de arranque simulada, así que no cambia las
+alternativas, `plymouthd.conf` ni el tema instalado por el paquete.
 
 ## Integración en la ISO
 
-- El overlay `includes.chroot` copia el tema a `/usr/share/plymouth/themes/xappiens/`.
-- `config/xappiens-os/hooks/chroot/20-plymouth.sh` lo fija como tema por
-  defecto (alternativa `default.plymouth` en modo manual y `plymouthd.conf`).
+- El tema está en `includes.chroot`, que viaja dentro de
+  `xappiens-default-settings`; `hooks/chroot/05-default-settings.sh` instala el
+  paquete y su postinst lo fija como tema por defecto (alternativa
+  `default.plymouth` en modo manual y `plymouthd.conf`).
 - El initramfs se regenera con dracut en la etapa `live`; la línea del kernel
   ya incluye `quiet splash`.

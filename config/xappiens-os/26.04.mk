@@ -25,7 +25,10 @@ POST_DISTRO_PKGS+=$(XAPPIENS_PKGS)
 
 # La personalización (identidad del sistema, ajustes por defecto, etc.) se
 # aplica mediante:
-#   config/xappiens-os/includes.chroot/  -> ficheros copiados al sistema instalado
+#   config/xappiens-os/includes.chroot/  -> sistema instalado; build.sh lo empaqueta
+#                                           en xappiens-default-settings y
+#                                           hooks/chroot/05-default-settings.sh
+#                                           instala el paquete
 #   config/xappiens-os/hooks/chroot/*.sh -> scripts ejecutados dentro del chroot
 #   config/xappiens-os/includes.live/    -> ficheros sólo para la sesión live
 #   config/xappiens-os/hooks/live/*.sh   -> scripts sólo para la sesión live
